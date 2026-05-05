@@ -2,7 +2,6 @@ import io.swagger.v3.oas.models.*;
 import io.swagger.v3.oas.models.media.*;
 import io.swagger.v3.oas.models.parameters.*;
 import io.swagger.v3.oas.models.responses.*;
-import io.swagger.v3.oas.models.security.SecurityRequirement;
 import io.swagger.v3.parser.OpenAPIV3Parser;
 import io.swagger.v3.parser.core.models.SwaggerParseResult;
 
@@ -17,6 +16,7 @@ public class KaratePromptBuilder {
     private static final String OUTPUT_DIR = "generated-prompts1";
     private static final String inputYamlPath = "src/main/resources/openapi.yaml";
     private static final boolean INCLUDE_GLOBAL_RESPONSES = true;
+    private static boolean INCLUDE_FIELD_DETAILS = true;
 
     public static void main(String[] args) throws IOException {
 
@@ -27,8 +27,15 @@ public class KaratePromptBuilder {
             System.err.println("❌ Failed to parse OpenAPI YAML: " + parseResult.getMessages());
             return;
         }
+        if (parseResult.getMessages() != null && !parseResult.getMessages().isEmpty()) {
+            System.out.println("Errors Found");
+            parseResult.getMessages().forEach(System.out::println);
 
+        } else {
+            System.out.println("No Errors Found");
+        }
         Map<String, Schema> schemaMap = Optional.ofNullable(openAPI.getComponents()).map(Components::getSchemas).orElse(Collections.emptyMap());
+        System.out.println("Loaded schemas:" + schemaMap.keySet());
 
         for (Map.Entry<String, PathItem> entry : openAPI.getPaths().entrySet()) {
             String path = entry.getKey();
@@ -48,13 +55,13 @@ public class KaratePromptBuilder {
         }
     }
 
-    private static String repeat(String str, int count) {
-        StringBuilder sb = new StringBuilder(str.length() * count);
-        for (int i = 0; i < count; i++) {
-            sb.append(str);
-        }
-        return sb.toString();
-    }
+//    private static String repeat(String str, int count) {
+//        StringBuilder sb = new StringBuilder(str.length() * count);
+//        for (int i = 0; i < count; i++) {
+//            sb.append(str);
+//        }
+//        return sb.toString();
+//    }
 
     private static String buildPrompt(OpenAPI openAPI, Map<String, Schema> schemaMap,
                                       String path, String method, Operation op) {
@@ -138,6 +145,7 @@ public class KaratePromptBuilder {
             for (Map.Entry<String, ApiResponse> responseEntry : responses.entrySet()) {
                 String statuscode = responseEntry.getKey();
                 ApiResponse response = responseEntry.getValue();
+
                 if (response.get$ref() != null) {
                     String ref = response.get$ref().replace("#/components/responses", "");
                     response = openAPI.getComponents().getResponses().get(ref);
@@ -176,7 +184,7 @@ public class KaratePromptBuilder {
                 .append("- Split scenarios by media type where applicable\n")
                 .append("- Special handling for multipart/form-data\n")
                 .append("- validate each fields in request for pattern, length, and invalid values (if there is any)\n")
-                .append("- validate the reposne schema for pattern, length, and invalid values (if there is any)\n")
+                .append("- validate the reponsne schema for pattern, length, and invalid values (if there is any)\n")
                 .append("- validate the response body fields value for 2xx responses (if there is any)\n")
                 .append("- Add scenarios for each expected error code: 4xx, 5xx, etc.\n")
                 .append("- Test edge cases: empty arrays, nulls, boundary values\n")
@@ -201,7 +209,6 @@ public class KaratePromptBuilder {
 //                .append(" - Ensure consistent indentation, readable formatting, and clear separation between sections.\n");
 
 
-
         return prompt.toString();
 
     }
@@ -216,31 +223,89 @@ public class KaratePromptBuilder {
     }
 
     private static void appendSchemaFields(StringBuilder prompt, Schema<?> schema, Map<String, Schema> schemaMap, int indent) {
-        if (schema == null) return;
+        appendSchemaFields(prompt, schema, schemaMap, indent, new HashSet<>());
+    }
+
+    private static void appendSchemaFields(StringBuilder prompt, Schema<?> schema, Map<String, Schema> schemaMap, int indent, Set<String> visitedRefs) {
+        if (schema == null) {
+            prompt.append(indent(indent)).append("- unknown schema (null)\n");
+            return;
+        }
+        ;
 
         if (schema.get$ref() != null) {
             String ref = schema.get$ref().replace("#/components/schemas/", "");
+            if (visitedRefs.contains(ref)) {
+                prompt.append(indent(indent)).append("-circular refernece detected").append(ref).append("\n");
+                return;
+            }
+            visitedRefs.add(ref);
             Schema<?> refSchema = schemaMap.get(ref);
             if (refSchema != null) {
-                appendSchemaFields(prompt, refSchema, schemaMap, indent);
+                appendSchemaFields(prompt, refSchema, schemaMap, indent, visitedRefs);
             } else {
                 prompt.append(indent(indent)).append("- unknown schema (unresolved ref: ").append(ref).append(")\n");
+                System.err.println("unresolved Schema refernce " + ref + " (parent indent=" + indent + ")");
+                System.err.println("Available Schema : " + schemaMap.keySet());
             }
+            visitedRefs.remove(ref);
             return;
         }
 
         if (schema.getAllOf() != null && !schema.getAllOf().isEmpty()) {
-            prompt.append(indent(indent)).append("allOf:\n");
-            for (Schema<?> s : schema.getAllOf()) {
-                appendSchemaFields(prompt, s, schemaMap, indent + 1);
+            Map<String, Schema<?>> mergedProperties = new LinkedHashMap<>();
+            // );prompt.append(indent(indent)).append("allOf:\n"
+            for (Schema<?> subSchema : schema.getAllOf()) {
+                Schema<?> resolved = subSchema;
+                if (subSchema.get$ref() != null) {
+                    String ref = subSchema.get$ref().replace("#/cpmponents/schemas/", "");
+                    resolved = schemaMap.get(ref);
+                }
+                if (resolved != null && resolved.getProperties() != null) {
+                    for (Map.Entry<String, Schema> entry : resolved.getProperties().entrySet()) {
+                        mergedProperties.putIfAbsent(entry.getKey(), entry.getValue());
+                    }
+                }
+            }
+            for (Schema<?> subSchema : schema.getAllOf()) {
+                if (subSchema.getProperties() != null) {
+                    for (Map.Entry<String, Schema> entry : subSchema.getProperties().entrySet()) {
+                        Schema<?> propSchema = entry.getValue();
+                        if ((propSchema.getType() == null && propSchema.get$ref() == null && propSchema.getAllOf() == null) && mergedProperties.containsKey(entry.getKey())) {
+                            propSchema = mergedProperties.get(entry.getKey());
+                        }
+                        prompt.append(indent(indent)).append("- ").append(entry.getKey());
+                        if (propSchema.get$ref() == null || propSchema.getAllOf() == null || propSchema.getOneOf() != null || propSchema.getAnyOf() != null || "object".equals(propSchema.getType()) || "array".equals(propSchema.getType())) {
+                            prompt.append(":\n");
+                            appendSchemaFields(prompt, propSchema, schemaMap, indent + 2, visitedRefs);
+                        } else {
+                            prompt.append(":  ");
+                            appendTypeAndConstraints(prompt, propSchema, indent);
+                        }
+
+                    }
+                }
+            }
+            for (Map.Entry<String, Schema<?>> entry : mergedProperties.entrySet()) {
+                if (schema.getProperties() == null || !schema.getProperties().containsKey(entry.getKey())) {
+                    prompt.append(indent(indent)).append("- ").append(entry.getKey());
+                    Schema<?> propSchema = entry.getValue();
+                    if (propSchema.get$ref() == null || propSchema.getAllOf() == null || propSchema.getOneOf() != null || propSchema.getAnyOf() != null || "object".equals(propSchema.getType()) || "array".equals(propSchema.getType())) {
+                        prompt.append(":\n");
+                        appendSchemaFields(prompt, propSchema, schemaMap, indent + 2, visitedRefs);
+                    } else {
+                        prompt.append(":  ");
+                        appendTypeAndConstraints(prompt, propSchema, indent);
+                    }
+                }
             }
             return;
         }
 
         if (schema.getOneOf() != null && !schema.getOneOf().isEmpty()) {
-            prompt.append(indent(indent)).append("oneOf:\n");
+            prompt.append(indent(indent)).append("- oneOf:\n");
             for (Schema<?> s : schema.getOneOf()) {
-                appendSchemaFields(prompt, s, schemaMap, indent + 1);
+                appendSchemaFields(prompt, s, schemaMap, indent + 2, visitedRefs);
             }
             return;
         }
@@ -248,68 +313,162 @@ public class KaratePromptBuilder {
         if (schema.getAnyOf() != null && !schema.getAnyOf().isEmpty()) {
             prompt.append(indent(indent)).append("anyOf:\n");
             for (Schema<?> s : schema.getAnyOf()) {
-                appendSchemaFields(prompt, s, schemaMap, indent + 1);
+                appendSchemaFields(prompt, s, schemaMap, indent + 2, visitedRefs);
             }
             return;
         }
 
 // Handle array
 
-        if ("array" .equals(schema.getType()) || schema instanceof ArraySchema) {
-            Schema<?> items = schema instanceof ArraySchema ? ((ArraySchema) schema).getItems() : schema.getItems();
-            prompt.append(indent(indent)).append("- array\n");
-            if (items != null) {
-                prompt.append(indent(indent + 1)).append("items:\n");
-                appendSchemaFields(prompt, items, schemaMap, indent + 2);
-            } else {
-                prompt.append(indent(indent + 1)).append(" unknown items schema\n");
-            }
+//        if ("array".equals(schema.getType()) || schema instanceof ArraySchema) {
+//            Schema<?> items = schema instanceof ArraySchema ? ((ArraySchema) schema).getItems() : schema.getItems();
+//            prompt.append(indent(indent)).append("- array\n");
+//            if (items != null) {
+//                prompt.append(indent(indent + 1)).append("items:\n");
+//                appendSchemaFields(prompt, items, schemaMap, indent + 2);
+//            } else {
+//                prompt.append(indent(indent + 1)).append(" unknown items schema\n");
+//            }
+//            return;
+//        }
+
+        if ("array".equals(schema.getType())) {
+            prompt.append(indent(indent)).append("- array of:\n");
+            prompt.append(indent(indent + 1)).append("items:\n");
+            Schema<?> items = schema.getItems();
+            appendSchemaFields(prompt, items, schemaMap, indent + 2, visitedRefs);
             return;
         }
 
 // Handle object
 
-        if ("object" .equals(schema.getType()) || schema.getProperties() != null) {
+        if ("object".equals(schema.getType()) || schema.getProperties() != null) {
             Map<String, Schema> props = schema.getProperties();
-            if (props != null && !props.isEmpty()) {
-                for (Map.Entry<String, Schema> entry : props.entrySet()) {
-                    String key = entry.getKey();
-                    Schema<?> prop = entry.getValue();
-                    String type = prop.getType() != null ? prop.getType() : "object";
-                    prompt.append(indent(indent)).append("- ").append(key)
-                            .append(" (type: ").append(type);
-
-                    if (prop.getFormat() != null) prompt.append(", format: ").append(prop.getFormat());
-                    if (prop.getEnum() != null) prompt.append(", enum: ").append(prop.getEnum());
-                    if (prop.getDefault() != null) prompt.append(", default: ").append(prop.getDefault());
-                    if (prop.getPattern() != null) prompt.append(", pattern: ").append(prop.getPattern());
-                    if (prop.getMinLength() != null) prompt.append(", minlength: ").append(prop.getMinLength());
-                    if (prop.getMaxLength() != null) prompt.append(", maxLength: ").append(prop.getMaxLength());
-                    prompt.append("\n");
-                    appendSchemaFields(prompt, prop, schemaMap, indent + 1);
+            if (props != null && !props.isEmpty() && schema.get$ref() != null) {
+                String ref = schema.get$ref().replace("#/components/schemas/", "");
+                Schema<?> refSchema = schemaMap.get(ref);
+                if (refSchema != null) {
+                    appendSchemaFields(prompt, refSchema, schemaMap, indent, visitedRefs);
+                    return;
                 }
-
+            }
+            if (props == null || props.isEmpty()) {
+                prompt.append(indent(indent)).append("- object (no properties)\n");
             } else {
-                prompt.append(indent(indent)).append("-object (no properties)\n");
-
-
+                for (Map.Entry<String, Schema> entry : props.entrySet()) {
+                    prompt.append(indent(indent)).append("- ").append(entry.getKey());
+                    //String key = entry.getKey();
+                    Schema<?> propSchema = entry.getValue();
+                    Set<String> localVisitedRefs = new HashSet<>(visitedRefs);
+                    while (propSchema.get$ref() != null) {
+                        String ref = propSchema.get$ref().replace("#/cpmponents/schemas/", "");
+                        if (localVisitedRefs.contains(ref)) {
+                            prompt.append(": circular reference detected :").append(ref).append("\n");
+                            break;
+                        }
+                        localVisitedRefs.add(ref);
+                        Schema<?> refSchema = schemaMap.get(ref);
+                        if (refSchema != null) {
+                            propSchema = refSchema;
+                            if ("object".equals(propSchema.getType()) && propSchema.getProperties() != null && !propSchema.getProperties().isEmpty()) {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if (propSchema.getAllOf() == null || propSchema.getOneOf() != null || propSchema.getAnyOf() != null || "object".equals(propSchema.getType()) || "array".equals(propSchema.getType())) {
+                        prompt.append(": \n");
+                    } else {
+                        prompt.append(": ");
+                        appendTypeAndConstraints(prompt, propSchema, indent);
+                    }
+                }
             }
             return;
         }
-        String type = schema.getType();
-        if (type != null) {
-            prompt.append(indent(indent)).append("- ").append(type);
-
-            if (schema.getFormat() != null) prompt.append("(format: ").append(schema.getFormat()).append(")");
-            if (schema.getEnum() != null) prompt.append("(enum: ").append(schema.getEnum()).append(")");
-            if (schema.getPattern() != null) prompt.append("(pattern: ").append(schema.getPattern()).append(")");
-            if (schema.getMinLength() != null) prompt.append("(minlength: ").append(schema.getMinLength()).append(")");
-            if (schema.getMaxLength() != null) prompt.append("(maxLength: ").append(schema.getMaxLength()).append(")");
-            prompt.append("\n");
+        // fallback to primitive
+        if (schema.getType() != null) {
+            prompt.append(indent(indent)).append("- ");
+            appendTypeAndConstraints(prompt, schema, indent);
         } else {
-            prompt.append(indent(indent)).append("- unknown Schema");
+            prompt.append(indent(indent)).append("- unknown schema (no Type)\n");
         }
+
     }
+
+    private static void appendTypeAndConstraints(StringBuilder prompt, Schema<?> schema, int indent) {
+        prompt.append(schema.getType() != null ? schema.getType() : "unknown");
+        if (schema.getFormat() != null) {
+            prompt.append(" (format: )").append(schema.getFormat()).append(")");
+        }
+        prompt.append("\n");
+        int subIndent = indent + 1;
+        if (schema.getPattern() != null) {
+            prompt.append(indent(subIndent))
+                    .append("pattern: ")
+                    .append(schema.getPattern())
+                    .append("\n");
+        }
+        // minLength
+        if (schema.getMinLength() != null) {
+            prompt.append(indent(subIndent))
+                    .append("minLength: ")
+                    .append(schema.getMinLength())
+                    .append("\n");
+        }
+
+// maxLength
+        if (schema.getMaxLength() != null) {
+            prompt.append(indent(subIndent))
+                    .append("maxLength: ")
+                    .append(schema.getMaxLength())
+                    .append("\n");
+        }
+
+// minimum
+        if (schema.getMinimum() != null) {
+            prompt.append(indent(subIndent))
+                    .append("minimum: ")
+                    .append(schema.getMinimum())
+                    .append("\n");
+        }
+
+// maximum
+        if (schema.getMaximum() != null) {
+            prompt.append(indent(subIndent))
+                    .append("maximum: ")
+                    .append(schema.getMaximum())
+                    .append("\n");
+        }
+
+// enum
+        if (schema.getEnum() != null && !schema.getEnum().isEmpty()) {
+            prompt.append(indent(subIndent))
+                    .append("enum: ")
+                    .append(schema.getEnum())
+                    .append("\n");
+        }
+
+// default
+        if (schema.getDefault() != null) {
+            prompt.append(indent(subIndent))
+                    .append("default: ")
+                    .append(schema.getDefault())
+                    .append("\n");
+        }
+
+// example
+        if (schema.getExample() != null) {
+            prompt.append(indent(subIndent))
+                    .append("example: ")
+                    .append(schema.getExample())
+                    .append("\n");
+        }
+
+
+    }
+
 
     private static String indent(int level) {
         StringBuilder sb = new StringBuilder(level * 2);
@@ -317,6 +476,7 @@ public class KaratePromptBuilder {
             sb.append("  ");
         }
         return sb.toString();
+
     }
 
     private static void savePromptToFile(String path, String method, String prompt) throws IOException {
