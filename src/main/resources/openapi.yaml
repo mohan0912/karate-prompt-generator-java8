@@ -63,11 +63,16 @@ components:
 
     PersonProfile:
       type: object
+      required: [name]
       properties:
         name:
           type: string
+          minLength: 2
+          maxLength: 100
         age:
           type: integer
+          minimum: 0
+          maximum: 150
         contact:
           $ref: '#/components/schemas/Contact'
 
@@ -78,6 +83,8 @@ components:
           properties:
             companyName:
               type: string
+              minLength: 1
+              maxLength: 200
         - $ref: '#/components/schemas/Contact'
 
     Contact:
@@ -85,6 +92,7 @@ components:
       properties:
         phone:
           type: string
+          pattern: '^\+?[0-9]{7,15}$'
         address:
           $ref: '#/components/schemas/Address'
 
@@ -95,10 +103,12 @@ components:
           properties:
             street:
               type: string
+              maxLength: 255
         - type: object
           properties:
             locationCode:
               type: string
+              pattern: '^[A-Z]{2}-\d{4}$'
 
     UserResponse:
       type: object

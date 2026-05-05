@@ -41,7 +41,7 @@ public class KaratePromptBuilder2Copilot {
 
     private static final String DEFAULT_INPUT_YAML_PATH = "src/main/resources/openapi.yaml";
     private static final String DEFAULT_OUTPUT_DIR = "generated-copilot-prompts";
-    private static final int MAX_SCHEMA_DEPTH = 10;
+    private static final int MAX_SCHEMA_DEPTH = 20;
 
     public static void main(String[] args) {
         String inputYamlPath = args != null && args.length > 0 && args[0] != null && !args[0].trim().isEmpty()
@@ -50,6 +50,10 @@ public class KaratePromptBuilder2Copilot {
         String outputDir = args != null && args.length > 1 && args[1] != null && !args[1].trim().isEmpty()
                 ? args[1].trim()
                 : DEFAULT_OUTPUT_DIR;
+        String businessRulesFilePath = args != null && args.length > 2 && args[2] != null && !args[2].trim().isEmpty()
+                ? args[2].trim()
+                : null;
+        String businessRulesFromFile = loadBusinessRulesFromFile(businessRulesFilePath);
 
         ParseOptions options = new ParseOptions();
         options.setResolve(true);
@@ -85,7 +89,7 @@ public class KaratePromptBuilder2Copilot {
 
                 try {
                     String markdown = buildPrompt(openAPI, schemaMap, endpointPath, method.name(), pathItem,
-                            operation, inputYamlPath, false);
+                            operation, inputYamlPath, false, businessRulesFilePath, businessRulesFromFile);
                     savePromptFile(outputDir, endpointPath, method.name(), operation, markdown);
                     success++;
                 } catch (Exception ex) {
@@ -105,7 +109,7 @@ public class KaratePromptBuilder2Copilot {
                     try {
                         String pseudoPath = "webhook:" + webhookName;
                         String markdown = buildPrompt(openAPI, schemaMap, pseudoPath, method.name(), webhookPathItem,
-                                operation, inputYamlPath, true);
+                                operation, inputYamlPath, true, businessRulesFilePath, businessRulesFromFile);
                         savePromptFile(outputDir, pseudoPath, method.name(), operation, markdown);
                         success++;
                     } catch (Exception ex) {
@@ -127,7 +131,9 @@ public class KaratePromptBuilder2Copilot {
                                       PathItem pathItem,
                                       Operation operation,
                                       String inputYamlPath,
-                                      boolean isWebhook) {
+                                      boolean isWebhook,
+                                      String businessRulesFilePath,
+                                      String businessRulesFromFile) {
         StringBuilder md = new StringBuilder();
         String operationId = safeOperationId(operation, method, endpointPath);
 
@@ -145,7 +151,7 @@ public class KaratePromptBuilder2Copilot {
         appendOperationMetadata(md, operation);
         appendSwaggerSource(md, inputYamlPath);
 
-        appendCopilotExecutionInstructions(md, inputYamlPath, operationId, method, endpointPath);
+        appendCopilotExecutionInstructions(md, inputYamlPath, operationId, method, endpointPath, businessRulesFilePath);
         appendApiInfo(md, openAPI);
         appendServerDetails(md, openAPI, pathItem, operation);
         appendComponentsPathItems(md, openAPI);
@@ -153,7 +159,7 @@ public class KaratePromptBuilder2Copilot {
         appendEndpointDetails(md, openAPI, schemaMap, pathItem, operation, isWebhook);
         appendExampleDataHints(md, openAPI, schemaMap, operation);
         appendTestInstructions(md, openAPI, schemaMap, endpointPath, method, operation, isWebhook, pathItem, inputYamlPath);
-        appendManualBusinessRulesTemplate(md);
+        appendManualBusinessRulesTemplate(md, businessRulesFilePath, businessRulesFromFile);
         appendGenerationChecklist(md, operationId, method, endpointPath);
 
         return md.toString();
@@ -174,7 +180,8 @@ public class KaratePromptBuilder2Copilot {
                                                            String inputYamlPath,
                                                            String operationId,
                                                            String method,
-                                                           String endpointPath) {
+                                                           String endpointPath,
+                                                           String businessRulesFilePath) {
         md.append("## Instructions for Copilot Agent (Claude Sonnet)\n\n");
         md.append("Use this file as the source prompt and generate or update Karate test cases for this endpoint.\n\n");
         md.append("### User-Provided Paths (fill in chat before generation)\n\n");
@@ -183,13 +190,28 @@ public class KaratePromptBuilder2Copilot {
         md.append("- `karate-config.js` path: `").append("<karate-project>/src/test/java/karate-config.js").append("`\n");
         md.append("- JUnit runner file path: `").append("<karate-project>/src/test/java/.../KarateRunner.java").append("`\n");
         md.append("- Data folder path: `").append("<karate-project>/src/test/resources/data").append("`\n\n");
+        md.append("- Swagger/OpenAPI path: `").append(inputYamlPath).append("`\n");
+        md.append("- Business rules text file path (optional): `")
+                .append(businessRulesFilePath == null ? "<optional-path-to-business-rules.txt>" : businessRulesFilePath)
+                .append("`\n\n");
+
+        md.append("### Example Chat Input Bundle\n\n");
+        md.append("```text\n");
+        md.append("Prompt file path: generated-copilot-prompts/POST_users_createUser.md\n");
+        md.append("Feature folder path: C:/work/karate-project/src/test/java/features\n");
+        md.append("karate-config.js path: C:/work/karate-project/src/test/java/karate-config.js\n");
+        md.append("JUnit runner file path: C:/work/karate-project/src/test/java/runner/KarateRunner.java\n");
+        md.append("Data folder path: C:/work/karate-project/src/test/resources/data\n");
+        md.append("Swagger/OpenAPI path: ").append(inputYamlPath).append("\n");
+        md.append("Business rules text file path (optional): C:/work/karate-project/docs/business-rules.txt\n");
+        md.append("```\n\n");
 
         md.append("### Generation Rules\n\n");
         md.append("1. Inspect the existing Karate framework and current test files first; then add new scenarios without breaking existing tests.\n");
         md.append("2. Reuse existing `Background`, common auth utilities, shared headers, and helper features when available.\n");
         md.append("3. Create or update a feature for this endpoint with tags including `@").append(operationId).append("` and method tag `@").append(method.toLowerCase()).append("`.\n");
-        md.append("4. Include positive, negative, validation, and business-rule scenarios based on this prompt and any extra scenarios provided in chat.\n");
-        md.append("5. If details are missing or ambiguous, inspect Swagger/OpenAPI source at `").append(inputYamlPath).append("` and derive the correct contract from there.\n");
+        md.append("4. Include positive, negative, validation, and business-rule scenarios using all available user inputs: markdown table, chat-window notes, and optional external business-rules text file.\n");
+        md.append("5. If details are missing or ambiguous, inspect Swagger/OpenAPI source path provided by user (default: `").append(inputYamlPath).append("`) and derive the correct contract from there.\n");
         md.append("6. If contract and existing tests conflict, keep existing project conventions and document assumptions in comments.\n\n");
 
         md.append("### Target Endpoint Context\n\n");
@@ -233,6 +255,27 @@ public class KaratePromptBuilder2Copilot {
         md.append("- Version: ").append(valueOrFallback(info.getVersion(), "(not provided)")).append("\n");
         if (info.getDescription() != null) {
             md.append("- Description: ").append(sanitizeInline(info.getDescription())).append("\n");
+        }
+        if (info.getTermsOfService() != null) {
+            md.append("- Terms of Service: `").append(info.getTermsOfService()).append("`\n");
+        }
+        if (info.getContact() != null) {
+            io.swagger.v3.oas.models.info.Contact contact = info.getContact();
+            List<String> contactParts = new ArrayList<>();
+            if (contact.getName() != null) contactParts.add(contact.getName());
+            if (contact.getEmail() != null) contactParts.add("<" + contact.getEmail() + ">");
+            if (contact.getUrl() != null) contactParts.add(contact.getUrl());
+            if (!contactParts.isEmpty()) {
+                md.append("- Contact: ").append(String.join(" ", contactParts)).append("\n");
+            }
+        }
+        if (info.getLicense() != null) {
+            io.swagger.v3.oas.models.info.License license = info.getLicense();
+            md.append("- License: ").append(valueOrFallback(license.getName(), "(not provided)"));
+            if (license.getUrl() != null) {
+                md.append(" (").append(license.getUrl()).append(")");
+            }
+            md.append("\n");
         }
         if (openAPI.getExternalDocs() != null && openAPI.getExternalDocs().getUrl() != null) {
             md.append("- API External Docs: `").append(openAPI.getExternalDocs().getUrl()).append("`\n");
@@ -553,7 +596,7 @@ public class KaratePromptBuilder2Copilot {
 
             appendRequestBodyEncodingDetails(md, media);
             appendExtensions(md, media.getExtensions(), "- media extension");
-            appendMediaExamples(md, media);
+            appendMediaExamples(md, openAPI, media);
         }
     }
 
@@ -589,7 +632,7 @@ public class KaratePromptBuilder2Copilot {
                         Set<String> seenRefs = new LinkedHashSet<>();
                         renderSchema(md, media.getSchema(), schemaMap, 0, seenRefs);
                         md.append("```\n\n");
-                        appendMediaExamples(md, media);
+                        appendMediaExamples(md, openAPI, media);
                     } else {
                         md.append("  - No schema provided\n\n");
                     }
@@ -739,18 +782,53 @@ public class KaratePromptBuilder2Copilot {
         }
     }
 
-    private static void appendManualBusinessRulesTemplate(StringBuilder md) {
+    private static void appendManualBusinessRulesTemplate(StringBuilder md,
+                                                         String businessRulesFilePath,
+                                                         String businessRulesFromFile) {
         md.append("## Manual Business Rule Scenarios (User Editable)\n\n");
-        md.append("Add your custom business validations in this table. Copilot must convert each row into one or more optimized Karate scenarios.\n\n");
+        md.append("Provide custom business validations using any of these channels: markdown table, chat-window notes, or external text file. Copilot must merge all provided inputs into optimized Karate scenarios.\n\n");
         md.append("| Scenario ID | Business Rule / Validation | Request Input / Data Setup | Expected Status Code | Expected Response Assertions |\n");
         md.append("|---|---|---|---|---|\n");
         md.append("| BR-01 | Example: reject duplicate email | email already exists | 409 | message contains 'already exists' |\n");
         md.append("| BR-02 | <add rule> | <input> | <status> | <expected response/body/header checks> |\n\n");
 
+        if (businessRulesFromFile != null && !businessRulesFromFile.trim().isEmpty()) {
+            md.append("### Business Rules from External File (Auto-Injected)\n\n");
+            md.append("- Source file: `").append(businessRulesFilePath).append("`\n\n");
+            md.append("```text\n");
+            md.append(businessRulesFromFile.replace("```", "'''")).append("\n");
+            md.append("```\n\n");
+        }
+
         md.append("Also provide additional scenarios in chat (if any). Copilot should combine:\n\n");
         md.append("1. OpenAPI contract scenarios from this prompt\n");
         md.append("2. Manual business-rule table entries\n");
-        md.append("3. Scenario descriptions provided in chat\n\n");
+        md.append("3. Scenario descriptions provided in chat\n");
+        md.append("4. External business-rules text file content (if provided)\n\n");
+    }
+
+    private static String loadBusinessRulesFromFile(String businessRulesFilePath) {
+        if (businessRulesFilePath == null || businessRulesFilePath.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            Path path = Paths.get(businessRulesFilePath.trim());
+            if (!Files.exists(path)) {
+                System.err.println("Business rules file not found: " + businessRulesFilePath);
+                return null;
+            }
+            byte[] bytes = Files.readAllBytes(path);
+            String text = new String(bytes, StandardCharsets.UTF_8).trim();
+            if (text.isEmpty()) {
+                System.err.println("Business rules file is empty: " + businessRulesFilePath);
+                return null;
+            }
+            System.out.println("Loaded business rules file: " + path);
+            return text;
+        } catch (Exception ex) {
+            System.err.println("Unable to read business rules file '" + businessRulesFilePath + "': " + ex.getMessage());
+            return null;
+        }
     }
 
     private static void appendGenerationChecklist(StringBuilder md,
@@ -868,7 +946,7 @@ public class KaratePromptBuilder2Copilot {
         }
     }
 
-    private static void appendMediaExamples(StringBuilder md, MediaType media) {
+    private static void appendMediaExamples(StringBuilder md, OpenAPI openAPI, MediaType media) {
         if (media == null) {
             return;
         }
@@ -879,6 +957,15 @@ public class KaratePromptBuilder2Copilot {
             md.append("- Named examples:\n");
             for (Map.Entry<String, Example> exampleEntry : media.getExamples().entrySet()) {
                 Example ex = exampleEntry.getValue();
+                // resolve $ref to components/examples
+                if (ex != null && ex.get$ref() != null && openAPI != null && openAPI.getComponents() != null
+                        && openAPI.getComponents().getExamples() != null) {
+                    String refName = extractRefName(ex.get$ref());
+                    Example resolved = openAPI.getComponents().getExamples().get(refName);
+                    if (resolved != null) {
+                        ex = resolved;
+                    }
+                }
                 String exValue = ex != null && ex.getValue() != null ? String.valueOf(ex.getValue()) : "(no value)";
                 md.append("  - `").append(exampleEntry.getKey()).append("`: `")
                         .append(sanitizeInline(exValue)).append("`\n");
@@ -1017,8 +1104,11 @@ public class KaratePromptBuilder2Copilot {
                     out.append(" (format=").append(fieldSchema.getFormat()).append(")");
                 }
                 out.append("\n");
-                renderLeafConstraints(out, fieldSchema, depth + 2);
-                renderSchemaCompositionsOnly(out, fieldSchema, schemaMap, depth + 2, new LinkedHashSet<>(seenRefs));
+                // Fully recurse into each field schema so nested objects/arrays/compositions
+                // and ALL their constraints (minLength, maxLength, pattern, etc.) are surfaced
+                if (fieldSchema != null) {
+                    renderSchema(out, fieldSchema, schemaMap, depth + 2, new LinkedHashSet<>(seenRefs));
+                }
             }
 
             appendObjectConstraints(out, schema, depth);
@@ -1336,6 +1426,23 @@ public class KaratePromptBuilder2Copilot {
         if (schema.getType() != null) {
             return schema.getType();
         }
+        // OAS 3.1: type can be a Set<String> (e.g. ["string","null"])
+        try {
+            Object typesObj = schema.getClass().getMethod("getTypes").invoke(schema);
+            if (typesObj instanceof Set) {
+                Set<?> types = (Set<?>) typesObj;
+                if (!types.isEmpty()) {
+                    StringBuilder sb = new StringBuilder();
+                    for (Object t : types) {
+                        if (sb.length() > 0) sb.append("|");
+                        sb.append(t);
+                    }
+                    return sb.toString();
+                }
+            }
+        } catch (Exception ignored) {
+            // OAS 3.0 parser — getTypes() not available
+        }
         if (schema.get$ref() != null) {
             return "$ref:" + extractRefName(schema.get$ref());
         }
@@ -1345,6 +1452,9 @@ public class KaratePromptBuilder2Copilot {
         if (schema.getItems() != null) {
             return "array";
         }
+        if (schema.getAllOf() != null && !schema.getAllOf().isEmpty()) return "allOf";
+        if (schema.getOneOf() != null && !schema.getOneOf().isEmpty()) return "oneOf";
+        if (schema.getAnyOf() != null && !schema.getAnyOf().isEmpty()) return "anyOf";
         return "unknown";
     }
 
